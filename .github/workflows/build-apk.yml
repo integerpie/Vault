@@ -1,0 +1,72 @@
+name: Build Vault APKs
+
+on:
+  push:
+    branches: [main, master]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - variant: dev
+            appId: com.myvault.dev
+            appName: Vault Dev
+          - variant: view
+            appId: com.myvault.view
+            appName: Vault View
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Create the Android project
+        run: |
+          mkdir app && cd app
+          npm init -y
+          npm i @capacitor/core@6 @capacitor/cli@6 @capacitor/android@6 @capacitor/filesystem@6 @capacitor/share@6
+          mkdir www
+          cp ../vault-${{ matrix.variant }}.html www/index.html
+          npx cap init "${{ matrix.appName }}" "${{ matrix.appId }}" --web-dir www
+          npx cap add android
+          npx cap sync android
+
+      - name: Build the APK
+        working-directory: app/android
+        run: ./gradlew assembleDebug --no-daemon
+
+      - name: Name the file
+        run: cp app/android/app/build/outputs/apk/debug/app-debug.apk vault-${{ matrix.variant }}.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: vault-${{ matrix.variant }}-apk
+          path: vault-${{ matrix.variant }}.apk
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: apks
+          merge-multiple: true
+      - name: Publish to the "latest" release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Latest APKs
+          files: apks/*.apk
