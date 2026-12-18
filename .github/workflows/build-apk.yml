@@ -44,6 +44,93 @@ jobs:
           npx cap add android
           npx cap sync android
 
+      - name: Add direct saving to the Downloads folder
+        run: |
+          APPPATH=$(echo "${{ matrix.appId }}" | tr . /)
+          cat > app/android/app/src/main/java/$APPPATH/MainActivity.java <<'JAVAEOF'
+          package __APPID__;
+
+          import android.content.ContentValues;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.os.Bundle;
+          import android.os.Environment;
+          import android.provider.MediaStore;
+          import android.util.Base64;
+          import android.webkit.JavascriptInterface;
+          import com.getcapacitor.BridgeActivity;
+          import java.io.OutputStream;
+
+          public class MainActivity extends BridgeActivity {
+            private OutputStream out;
+            private Uri uri;
+
+            @Override
+            public void onCreate(Bundle savedInstanceState) {
+              super.onCreate(savedInstanceState);
+              getBridge().getWebView().addJavascriptInterface(new Saver(), "VaultSaver");
+            }
+
+            private class Saver {
+              @JavascriptInterface
+              public String begin(String name, String mime) {
+                try {
+                  abort();
+                  if (Build.VERSION.SDK_INT < 29) return "unsupported";
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.Downloads.DISPLAY_NAME, name);
+                  v.put(MediaStore.Downloads.MIME_TYPE, (mime == null || mime.isEmpty()) ? "application/octet-stream" : mime);
+                  v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Vault");
+                  v.put(MediaStore.Downloads.IS_PENDING, 1);
+                  uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
+                  if (uri == null) return "error";
+                  out = getContentResolver().openOutputStream(uri);
+                  return out == null ? "error" : "ok";
+                } catch (Exception e) {
+                  return "error";
+                }
+              }
+
+              @JavascriptInterface
+              public boolean write(String b64) {
+                try {
+                  out.write(Base64.decode(b64, Base64.DEFAULT));
+                  return true;
+                } catch (Exception e) {
+                  return false;
+                }
+              }
+
+              @JavascriptInterface
+              public String end() {
+                try {
+                  out.close();
+                  out = null;
+                  ContentValues v = new ContentValues();
+                  v.put(MediaStore.Downloads.IS_PENDING, 0);
+                  getContentResolver().update(uri, v, null, null);
+                  uri = null;
+                  return "Downloads/Vault";
+                } catch (Exception e) {
+                  return "";
+                }
+              }
+
+              @JavascriptInterface
+              public void abort() {
+                try {
+                  if (out != null) out.close();
+                  if (uri != null) getContentResolver().delete(uri, null, null);
+                } catch (Exception e) {
+                }
+                out = null;
+                uri = null;
+              }
+            }
+          }
+          JAVAEOF
+          sed -i "s/__APPID__/${{ matrix.appId }}/" app/android/app/src/main/java/$APPPATH/MainActivity.java
+
       - name: Build the APK
         working-directory: app/android
         run: ./gradlew assembleDebug --no-daemon
