@@ -9,7 +9,50 @@ permissions:
   contents: write
 
 jobs:
+  keystore:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Check the key password secret
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ ${#KEYSTORE_PASSWORD} -lt 8 ]; then
+            echo "::error::Add a repository secret named KEYSTORE_PASSWORD (at least 8 characters). Settings > Secrets and variables > Actions > New repository secret."
+            exit 1
+          fi
+
+      - name: Create the signing key (only the very first time)
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          if [ -f vault.keystore.enc ]; then
+            echo "Signing key already exists, using it."
+          else
+            keytool -genkeypair -keystore vault.p12 -storetype PKCS12 -alias vault -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Vault" -storepass:env KEYSTORE_PASSWORD -keypass:env KEYSTORE_PASSWORD
+            openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -in vault.p12 -out vault.keystore.enc -pass env:KEYSTORE_PASSWORD
+            rm vault.p12
+            git config user.name "github-actions"
+            git config user.email "github-actions@users.noreply.github.com"
+            git add vault.keystore.enc
+            git commit -m "Add signing key (encrypted with your KEYSTORE_PASSWORD)"
+            git push
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: keystore
+          path: vault.keystore.enc
   build:
+    needs: keystore
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -86,16 +129,27 @@ jobs:
           cat > app/android/app/src/main/java/$APPPATH/MainActivity.java <<'JAVAEOF'
           package __APPID__;
 
+          import android.app.Activity;
           import android.content.ContentValues;
+          import android.content.Intent;
+          import android.database.Cursor;
           import android.net.Uri;
           import android.os.Build;
           import android.os.Bundle;
           import android.os.Environment;
+          import android.provider.DocumentsContract;
           import android.provider.MediaStore;
           import android.util.Base64;
           import android.webkit.JavascriptInterface;
           import com.getcapacitor.BridgeActivity;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
           import java.io.OutputStream;
+          import java.io.RandomAccessFile;
+          import java.util.ArrayList;
+          import org.json.JSONArray;
+          import org.json.JSONObject;
 
           public class MainActivity extends BridgeActivity {
             private OutputStream out;
@@ -108,7 +162,131 @@ jobs:
               getBridge().getWebView().addJavascriptInterface(new Saver(), "VaultSaver");
             }
 
-            private class Saver {
+              private static final int PICK_TREE = 7421;
+
+            private void js(final String code) {
+              runOnUiThread(new Runnable() {
+                public void run() {
+                  getBridge().getWebView().evaluateJavascript(code, null);
+                }
+              });
+            }
+
+            private void deleteDir(File f) {
+              File[] kids = f.listFiles();
+              if (kids != null) for (File k : kids) deleteDir(k);
+              f.delete();
+            }
+
+            @Override
+            public void onActivityResult(int requestCode, int resultCode, Intent data) {
+              super.onActivityResult(requestCode, resultCode, data);
+              if (requestCode != PICK_TREE) return;
+              if (resultCode != Activity.RESULT_OK || data == null || data.getData() == null) {
+                js("window.__folderPicked(" + JSONObject.quote("{\"cancel\":true}") + ")");
+                return;
+              }
+              final Uri tree = data.getData();
+              new Thread(new Runnable() {
+                public void run() {
+                  readTree(tree);
+                }
+              }).start();
+            }
+
+            private String nameOf(Uri tree, String docId) {
+              Cursor c = getContentResolver().query(DocumentsContract.buildDocumentUriUsingTree(tree, docId), new String[] {DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
+              try {
+                if (c != null && c.moveToFirst()) return c.getString(0);
+              } finally {
+                if (c != null) c.close();
+              }
+              return "Folder";
+            }
+
+            private void walk(Uri tree, String docId, String path, ArrayList<String[]> out) {
+              Uri kids = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+              Cursor c = getContentResolver().query(kids, new String[] {DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME, DocumentsContract.Document.COLUMN_MIME_TYPE}, null, null, null);
+              if (c == null) return;
+              ArrayList<String[]> dirs = new ArrayList<String[]>();
+              try {
+                while (c.moveToNext()) {
+                  String id = c.getString(0), name = c.getString(1), mime = c.getString(2);
+                  if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) dirs.add(new String[] {id, name});
+                  else out.add(new String[] {path, name, id, mime});
+                }
+              } finally {
+                c.close();
+              }
+              for (String[] d : dirs) walk(tree, d[0], path + "/" + d[1], out);
+            }
+
+            private void readTree(Uri tree) {
+              try {
+                File dir = new File(getCacheDir(), "pick");
+                deleteDir(dir);
+                dir.mkdirs();
+                String rootId = DocumentsContract.getTreeDocumentId(tree);
+                ArrayList<String[]> found = new ArrayList<String[]>();
+                walk(tree, rootId, nameOf(tree, rootId), found);
+                JSONArray arr = new JSONArray();
+                for (int i = 0; i < found.size(); i++) {
+                  String[] f = found.get(i);
+                  js("window.__folderProgress&&window.__folderProgress(" + (i + 1) + "," + found.size() + ")");
+                  InputStream in = getContentResolver().openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, f[2]));
+                  File target = new File(dir, String.valueOf(i));
+                  FileOutputStream o = new FileOutputStream(target);
+                  byte[] buf = new byte[65536];
+                  int n;
+                  while ((n = in.read(buf)) > 0) o.write(buf, 0, n);
+                  o.close();
+                  in.close();
+                  JSONObject j = new JSONObject();
+                  j.put("i", i);
+                  j.put("path", f[0]);
+                  j.put("name", f[1]);
+                  j.put("t", f[3]);
+                  j.put("s", target.length());
+                  arr.put(j);
+                }
+                JSONObject res = new JSONObject();
+                res.put("files", arr);
+                js("window.__folderPicked(" + JSONObject.quote(res.toString()) + ")");
+              } catch (Exception e) {
+                String m = String.valueOf(e.getMessage()).replace("\"", "'");
+                js("window.__folderPicked(" + JSONObject.quote("{\"error\":\"Could not read the folder: " + m + "\"}") + ")");
+              }
+            }
+
+          private class Saver {
+              @JavascriptInterface
+              public void pickFolder() {
+                runOnUiThread(new Runnable() {
+                  public void run() {
+                    startActivityForResult(new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE), PICK_TREE);
+                  }
+                });
+              }
+
+              @JavascriptInterface
+              public String readPart(int idx, double offset, int len) {
+                try {
+                  RandomAccessFile r = new RandomAccessFile(new File(getCacheDir(), "pick/" + idx), "r");
+                  r.seek((long) offset);
+                  byte[] b = new byte[len];
+                  r.readFully(b);
+                  r.close();
+                  return Base64.encodeToString(b, Base64.NO_WRAP);
+                } catch (Exception e) {
+                  return "";
+                }
+              }
+
+              @JavascriptInterface
+              public void cleanup() {
+                deleteDir(new File(getCacheDir(), "pick"));
+              }
+
               @JavascriptInterface
               public String begin(String name, String mime, String post) {
                 try {
@@ -172,12 +350,28 @@ jobs:
           JAVAEOF
           sed -i "s/__APPID__/${{ matrix.appId }}/" app/android/app/src/main/java/$APPPATH/MainActivity.java
 
+      - name: Number the version so each build can update the last one
+        run: |
+          sed -i "s/versionCode 1/versionCode ${{ github.run_number }}/; s/versionName \"1.0\"/versionName \"1.${{ github.run_number }}\"/" app/android/app/build.gradle
+          grep -n "versionCode\|versionName" app/android/app/build.gradle
+
       - name: Build the APK
         working-directory: app/android
         run: ./gradlew assembleDebug --no-daemon
 
-      - name: Name the file
-        run: cp app/android/app/build/outputs/apk/debug/app-debug.apk vault-${{ matrix.variant }}.apk
+      - uses: actions/download-artifact@v4
+        with:
+          name: keystore
+
+      - name: Sign the APK with your key
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+        run: |
+          openssl enc -d -aes-256-cbc -pbkdf2 -iter 200000 -in vault.keystore.enc -out vault.p12 -pass env:KEYSTORE_PASSWORD
+          BT=$(ls -d $ANDROID_HOME/build-tools/* | sort -V | tail -1)
+          $BT/apksigner sign --ks vault.p12 --ks-key-alias vault --ks-pass env:KEYSTORE_PASSWORD --key-pass env:KEYSTORE_PASSWORD --out vault-${{ matrix.variant }}.apk app/android/app/build/outputs/apk/debug/app-debug.apk
+          $BT/apksigner verify --print-certs vault-${{ matrix.variant }}.apk | grep -i "SHA-256"
+          rm vault.p12
 
       - uses: actions/upload-artifact@v4
         with:
