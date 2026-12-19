@@ -44,6 +44,42 @@ jobs:
           npx cap add android
           npx cap sync android
 
+      - name: Put the Vault logo on the app
+        run: |
+          cd app
+          npm i sharp
+          cp ../logo.png logo.png
+          cat > make-icons.js <<'ICONEOF'
+          const sharp = require('sharp'), fs = require('fs'), path = require('path');
+          const res = process.argv[2], logo = process.argv[3];
+          const dens = { mdpi: 1, hdpi: 1.5, xhdpi: 2, xxhdpi: 3, xxxhdpi: 4 };
+          (async () => {
+            for (const [d, m] of Object.entries(dens)) {
+              const dir = path.join(res, 'mipmap-' + d);
+              fs.mkdirSync(dir, { recursive: true });
+              const fg = Math.round(108 * m), leg = Math.round(48 * m), big = Math.round(leg * 1.35), off = Math.round((big - leg) / 2);
+              // adaptive foreground (transparent, logo inside the safe zone)
+              await sharp(logo).resize(fg, fg).png().toFile(path.join(dir, 'ic_launcher_foreground.png'));
+              // legacy square icon: logo larger, on white
+              const lg = await sharp(logo).resize(big, big).extract({ left: off, top: off, width: leg, height: leg }).png().toBuffer();
+              const square = await sharp({ create: { width: leg, height: leg, channels: 4, background: '#ffffff' } }).composite([{ input: lg }]).png().toBuffer();
+              await sharp(square).toFile(path.join(dir, 'ic_launcher.png'));
+              const mask = Buffer.from('<svg width="' + leg + '" height="' + leg + '"><circle cx="' + leg / 2 + '" cy="' + leg / 2 + '" r="' + leg / 2 + '"/></svg>');
+              await sharp(square).composite([{ input: mask, blend: 'dest-in' }]).png().toFile(path.join(dir, 'ic_launcher_round.png'));
+            }
+            const any = path.join(res, 'mipmap-anydpi-v26');
+            fs.mkdirSync(any, { recursive: true });
+            const xml = '<?xml version="1.0" encoding="utf-8"?>\n<adaptive-icon xmlns:android="http://schemas.android.com/apk/res/android">\n    <background android:drawable="@color/vault_icon_bg"/>\n    <foreground android:drawable="@mipmap/ic_launcher_foreground"/>\n</adaptive-icon>\n';
+            fs.writeFileSync(path.join(any, 'ic_launcher.xml'), xml);
+            fs.writeFileSync(path.join(any, 'ic_launcher_round.xml'), xml);
+            const vals = path.join(res, 'values');
+            fs.mkdirSync(vals, { recursive: true });
+            fs.writeFileSync(path.join(vals, 'vault_icon_bg.xml'), '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n    <color name="vault_icon_bg">#FFFFFF</color>\n</resources>\n');
+            console.log('icons written');
+          })();
+          ICONEOF
+          node make-icons.js android/app/src/main/res logo.png
+
       - name: Add direct saving to the Downloads folder
         run: |
           APPPATH=$(echo "${{ matrix.appId }}" | tr . /)
@@ -64,6 +100,7 @@ jobs:
           public class MainActivity extends BridgeActivity {
             private OutputStream out;
             private Uri uri;
+            private String rel = "";
 
             @Override
             public void onCreate(Bundle savedInstanceState) {
@@ -73,14 +110,18 @@ jobs:
 
             private class Saver {
               @JavascriptInterface
-              public String begin(String name, String mime) {
+              public String begin(String name, String mime, String post) {
                 try {
                   abort();
                   if (Build.VERSION.SDK_INT < 29) return "unsupported";
                   ContentValues v = new ContentValues();
                   v.put(MediaStore.Downloads.DISPLAY_NAME, name);
                   v.put(MediaStore.Downloads.MIME_TYPE, (mime == null || mime.isEmpty()) ? "application/octet-stream" : mime);
-                  v.put(MediaStore.Downloads.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS + "/Vault");
+                  String sub = (post == null ? "" : post).replaceAll("[\\\\/:*?\"<>|]", "_").trim();
+                  while (sub.startsWith(".")) sub = sub.substring(1);
+                  if (sub.isEmpty()) sub = "Untitled post";
+                  rel = Environment.DIRECTORY_DOWNLOADS + "/repo/vault/" + sub;
+                  v.put(MediaStore.Downloads.RELATIVE_PATH, rel);
                   v.put(MediaStore.Downloads.IS_PENDING, 1);
                   uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, v);
                   if (uri == null) return "error";
@@ -110,7 +151,7 @@ jobs:
                   v.put(MediaStore.Downloads.IS_PENDING, 0);
                   getContentResolver().update(uri, v, null, null);
                   uri = null;
-                  return "Downloads/Vault";
+                  return rel;
                 } catch (Exception e) {
                   return "";
                 }
